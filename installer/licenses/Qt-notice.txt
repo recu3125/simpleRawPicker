@@ -1,0 +1,22 @@
+This installer includes Qt and Qt for Python (PySide6 and Shiboken) under
+the GNU Lesser General Public License, version 3. The LGPL and the GPL text
+it incorporates are included in this directory.
+
+Corresponding source code for the bundled version (6.12.0):
+
+Qt base: https://github.com/qt/qtbase/tree/v6.12.0
+Qt for Python and Shiboken:
+https://download.qt.io/official_releases/QtForPython/pyside6/PySide6-6.12.0-src/
+
+Qt third-party attribution information:
+https://doc.qt.io/qt-6/licenses-used-in-qt.html
+https://doc.qt.io/qtforpython-6/licenses.html
+
+The program loads Qt DLLs, plugins, and PySide6/Shiboken modules from files
+in the installation's _internal directory. To use a modified compatible
+build, close Simple Raw Picker, save a copy of the original files, and
+replace the corresponding files in _internal or its PySide6 and shiboken6
+subdirectories. Preserve the directory structure and use a Windows x64
+build ABI-compatible with the bundled Qt and Python 3.13. Then start the
+program. You may modify and replace these components, and reverse engineer
+the application for debugging such modifications, as permitted by the LGPL.

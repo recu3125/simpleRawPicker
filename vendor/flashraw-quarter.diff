@@ -1,0 +1,315 @@
+diff --git a/crates/flashraw-python/pyproject.toml b/crates/flashraw-python/pyproject.toml
+index fa70fcb..191da09 100644
+--- a/crates/flashraw-python/pyproject.toml
++++ b/crates/flashraw-python/pyproject.toml
+@@ -4,11 +4,12 @@ build-backend = "maturin"
+ 
+ [project]
+ name = "flashraw"
++version = "0.5.3+quarter.1"
+ description = "Fast, safe camera RAW decoding (DNG, CR2, CR3, NEF, ARW, RAF, RW2, ORF, PEF and more) with zero-copy NumPy output"
+ readme = "README.md"
+ requires-python = ">=3.9"
+ license = "MIT OR Apache-2.0"
+-license-files = ["LICENSE-MIT", "LICENSE-APACHE"]
++license-files = ["LICENSE-MIT", "LICENSE-APACHE", "THIRD-PARTY-NOTICES.txt", "RUST-STDLIB-COPYRIGHT.html"]
+ authors = [{ name = "Yassine Bouanane" }]
+ keywords = ["raw", "camera", "dng", "image", "decoder", "numpy"]
+ classifiers = [
+@@ -25,7 +26,6 @@ classifiers = [
+     "Typing :: Typed",
+ ]
+ dependencies = ["numpy>=1.19"]
+-dynamic = ["version"]
+ 
+ [project.optional-dependencies]
+ pil = ["pillow>=8"]
+diff --git a/crates/flashraw-python/src/rawfile.rs b/crates/flashraw-python/src/rawfile.rs
+index 2b61f98..9be4b6b 100644
+--- a/crates/flashraw-python/src/rawfile.rs
++++ b/crates/flashraw-python/src/rawfile.rs
+@@ -329,7 +329,7 @@ impl RawFile {
+             invalid(
+                 py,
+                 format!(
+-                    "unknown demosaic {demosaic:?} (expected bilinear, half-size, edge-aware, ahd, ppg, rcd or auto)"
++                    "unknown demosaic {demosaic:?} (expected bilinear, half-size, quarter-size, edge-aware, ahd, ppg, rcd or auto)"
+                 ),
+             )
+         })?;
+diff --git a/crates/flashraw/src/gpu.rs b/crates/flashraw/src/gpu.rs
+index 080a7b4..d2f37f1 100644
+--- a/crates/flashraw/src/gpu.rs
++++ b/crates/flashraw/src/gpu.rs
+@@ -145,7 +145,7 @@ fn select(raw: &FlashRaw<'_>, opts: &DecodeOptions) -> Result<Option<(Arc<GpuCon
+     // demosaic's smoothing levels, the chromatic aberration correction and camera profiles run on
+     // the CPU only.
+     if (opts.highlights != crate::Highlights::Clip
+-        || matches!(opts.demosaic, crate::Demosaic::Ppg | crate::Demosaic::Rcd)
++        || matches!(opts.demosaic, crate::Demosaic::QuarterSize | crate::Demosaic::Ppg | crate::Demosaic::Rcd)
+         || opts.white_balance != crate::WhiteBalanceMode::AsShot
+         || opts.white_balance_multipliers.is_some()
+         || opts.noise_reduction != crate::NoiseReduction::Auto
+@@ -155,7 +155,7 @@ fn select(raw: &FlashRaw<'_>, opts: &DecodeOptions) -> Result<Option<(Arc<GpuCon
+     {
+         if resident {
+             return Err(Error::NotAvailable(
+-                "GPU-resident RGB output with the PPG or RCD demosaic, highlight modes, white balance modes, a noise level, chromatic aberration correction or a camera profile".into(),
++                "GPU-resident RGB output with quarter-size, PPG, RCD, highlight modes, white balance modes, a noise level, chromatic aberration correction or a camera profile".into(),
+             ));
+         }
+         return Ok(None);
+diff --git a/crates/flashraw/src/lib.rs b/crates/flashraw/src/lib.rs
+index 18fafd7..9d3d128 100644
+--- a/crates/flashraw/src/lib.rs
++++ b/crates/flashraw/src/lib.rs
+@@ -340,6 +340,12 @@ impl<'a> FlashRaw<'a> {
+                 opts.demosaic.name()
+             )));
+         }
++        if opts.demosaic == Demosaic::QuarterSize
++            && opts.output.is_rgb()
++            && stagger::of(self.metadata(), self.decoder.frame_info()).is_some()
++        {
++            return Err(Error::InvalidArgument("quarter-size requires a regular Bayer grid".into()));
++        }
+         // One thread: run on the calling thread rather than on a one-worker pool, so the
+         // decode keeps the caller's scheduling class (a lone pool worker may be placed on
+         // an efficiency core).
+diff --git a/crates/flashraw/src/opcodes.rs b/crates/flashraw/src/opcodes.rs
+index 270d881..43f9364 100644
+--- a/crates/flashraw/src/opcodes.rs
++++ b/crates/flashraw/src/opcodes.rs
+@@ -295,10 +295,14 @@ impl Lists {
+             }
+         };
+         let mut lparams = params.clone();
+-        let staged3 = self.has_pixel_ops(2) && params.demosaic != Demosaic::HalfSize && window.is_some();
++        let reduced = matches!(params.demosaic, Demosaic::HalfSize | Demosaic::QuarterSize);
++        let staged3 = self.has_pixel_ops(2) && !reduced && window.is_some();
+         if !staged3 {
+             if self.has_pixel_ops(2) {
+-                self.record_unused(2, "half-size output");
++                self.record_unused(
++                    2,
++                    if params.demosaic == Demosaic::QuarterSize { "quarter-size output" } else { "half-size output" },
++                );
+             }
+             return process::develop_staged(img, &linfo, origin, &lparams, enc, parallel, Some(&rows), None);
+         }
+@@ -437,7 +441,10 @@ mod tests {
+         linfo.black_level = BlackLevel::uniform(0.0);
+         linfo.white_level = WhiteLevel::uniform(65535);
+         let window = active_window(info, origin, img.width, img.height);
+-        if !l.has_pixel_ops(2) || params.demosaic == Demosaic::HalfSize || window.is_none() {
++        if !l.has_pixel_ops(2)
++            || matches!(params.demosaic, Demosaic::HalfSize | Demosaic::QuarterSize)
++            || window.is_none()
++        {
+             let d = process::develop(&lin, &linfo, origin, params, false).unwrap();
+             return process::encode_image(d, enc, &params.curve, params.tone.as_deref(), params.orientation, false);
+         }
+diff --git a/crates/flashraw/src/options.rs b/crates/flashraw/src/options.rs
+index 4be5ea3..17e30c9 100644
+--- a/crates/flashraw/src/options.rs
++++ b/crates/flashraw/src/options.rs
+@@ -213,6 +213,8 @@ pub enum Demosaic {
+     Bilinear,
+     /// 2x2 superpixel binning: half resolution, fastest, no interpolation artefacts.
+     HalfSize,
++    /// 4x4 Bayer binning: one RGB pixel per block, at quarter width and height (CPU only).
++    QuarterSize,
+     /// Directionally weighted 7x7 filters for Bayer and X-Trans sensors: far fewer zipper
+     /// and false-colour artefacts than [`Demosaic::Bilinear`], several times slower. Other
+     /// sensors use bilinear. The GPU backend runs it too (about 6x its bilinear kernel time);
+@@ -564,7 +566,7 @@ impl Demosaic {
+     /// True for the algorithms that need a Bayer sensor and are rejected with
+     /// [`crate::Error::InvalidArgument`] on other sensors when an RGB output is requested.
+     pub fn requires_bayer(self) -> bool {
+-        matches!(self, Demosaic::Ppg | Demosaic::Rcd)
++        matches!(self, Demosaic::QuarterSize | Demosaic::Ppg | Demosaic::Rcd)
+     }
+ 
+     /// Parse a demosaic name (`bilinear`, `half`/`half-size`, `edge-aware`, `ahd`, `auto`; case-insensitive).
+@@ -572,6 +574,7 @@ impl Demosaic {
+         Some(match s.to_ascii_lowercase().replace('_', "-").as_str() {
+             "bilinear" => Demosaic::Bilinear,
+             "half" | "half-size" | "halfsize" => Demosaic::HalfSize,
++            "quarter" | "quarter-size" | "quartersize" => Demosaic::QuarterSize,
+             "edge-aware" | "edgeaware" => Demosaic::EdgeAware,
+             "ahd" => Demosaic::Ahd,
+             "ppg" => Demosaic::Ppg,
+@@ -586,6 +589,7 @@ impl Demosaic {
+         match self {
+             Demosaic::Bilinear => "bilinear",
+             Demosaic::HalfSize => "half-size",
++            Demosaic::QuarterSize => "quarter-size",
+             Demosaic::EdgeAware => "edge-aware",
+             Demosaic::Ahd => "ahd",
+             Demosaic::Ppg => "ppg",
+@@ -766,6 +770,7 @@ mod tests {
+         for d in [
+             Demosaic::Bilinear,
+             Demosaic::HalfSize,
++            Demosaic::QuarterSize,
+             Demosaic::EdgeAware,
+             Demosaic::Ahd,
+             Demosaic::Ppg,
+diff --git a/crates/flashraw/src/process.rs b/crates/flashraw/src/process.rs
+index edb45c2..a8437d4 100644
+--- a/crates/flashraw/src/process.rs
++++ b/crates/flashraw/src/process.rs
+@@ -838,6 +838,7 @@ pub(crate) struct Kernel<'a> {
+     recon: ReconModel,
+     crop: Rect,
+     half: bool,
++    quarter: bool,
+     /// Edge-aware demosaic of Bayer / X-Trans frames (`Demosaic::EdgeAware`).
+     edge: Option<edgeaware::Plan>,
+     /// Homogeneity-directed demosaic of Bayer frames (`Demosaic::Ahd`).
+@@ -972,6 +973,28 @@ impl Kernel<'_> {
+             self.cfa.map(|p| self.chan[p.color_at(x + ox0, y + oy0) as usize] as usize).unwrap_or(1)
+         };
+         let nch = if self.m4.is_some() { 4 } else { 3 };
++        if self.quarter {
++            let x0 = self.crop.x as usize;
++            let y0 = self.crop.y as usize + oy * 4;
++            let rows = [0, 1, 2, 3].map(|dy| cache.get(self, y0 + dy));
++            let [a, b, c, d] = rows.map(|i| &cache.rows[i].1);
++            let channels = [color(x0, y0), color(x0 + 1, y0), color(x0, y0 + 1), color(x0 + 1, y0 + 1)];
++            let red = channels.iter().position(|&ch| ch == 0).unwrap();
++            let blue = channels.iter().position(|&ch| ch == 2).unwrap();
++            let green0 = channels.iter().position(|&ch| ch == 1).unwrap();
++            let green1 = channels.iter().rposition(|&ch| ch == 1).unwrap();
++            for (i, o) in out.iter_mut().enumerate() {
++                let x = x0 + i * 4;
++                let sums = [
++                    a[x] + a[x + 2] + c[x] + c[x + 2],
++                    a[x + 1] + a[x + 3] + c[x + 1] + c[x + 3],
++                    b[x] + b[x + 2] + d[x] + d[x + 2],
++                    b[x + 1] + b[x + 3] + d[x + 1] + d[x + 3],
++                ];
++                *o = self.finish([sums[red] * 0.25, (sums[green0] + sums[green1]) * 0.125, sums[blue] * 0.25]);
++            }
++            return;
++        }
+         if self.half {
+             let y0 = self.crop.y as usize + oy * 2;
+             let r0 = cache.get(self, y0);
+@@ -1302,6 +1325,7 @@ fn kernel_with<'a>(
+         recon: params.recon,
+         crop,
+         half: params.demosaic == Demosaic::HalfSize,
++        quarter: params.demosaic == Demosaic::QuarterSize,
+         edge: match (params.demosaic, info.cfa) {
+             (Demosaic::EdgeAware, Some(cfa)) if cpp == 1 && m4.is_none() => {
+                 edgeaware::Plan::new(&cfa, &chan, origin_usize(origin))
+@@ -1381,16 +1405,22 @@ fn normalized_min(wb: [f32; 4]) -> [f32; 4] {
+     if min == f32::MAX { [1.0; 4] } else { wb.map(|v| if v.is_finite() && v > 0.0 { v / min } else { 1.0 }) }
+ }
+ 
+-fn output_dims(img: &RawImage, params: &DevelopParams) -> Result<(Rect, u32, u32)> {
++fn output_dims(img: &RawImage, info: &FrameInfo, params: &DevelopParams) -> Result<(Rect, u32, u32)> {
+     let crop = params.crop.clamp_to(img.width, img.height);
+     if crop.is_empty() {
+         return Err(Error::InvalidArgument("empty develop region".into()));
+     }
+-    let (ow, oh) = if params.demosaic == Demosaic::HalfSize {
+-        (crop.width / 2, crop.height / 2)
+-    } else {
+-        (crop.width, crop.height)
++    let divisor = match params.demosaic {
++        Demosaic::HalfSize => 2,
++        Demosaic::QuarterSize => {
++            if img.cpp != 1 || !info.cfa.is_some_and(|cfa| cfa.is_bayer()) {
++                return Err(Error::InvalidArgument("quarter-size requires a Bayer mosaic".into()));
++            }
++            4
++        }
++        _ => 1,
+     };
++    let (ow, oh) = (crop.width / divisor, crop.height / divisor);
+     if ow == 0 || oh == 0 {
+         return Err(Error::InvalidArgument("develop region too small".into()));
+     }
+@@ -1479,7 +1509,7 @@ pub fn develop(
+     params: &DevelopParams,
+     parallel: bool,
+ ) -> Result<Developed> {
+-    let (crop, ow, oh) = output_dims(img, params)?;
++    let (crop, ow, oh) = output_dims(img, info, params)?;
+     let k = kernel(img, info, origin, params, crop);
+     let mut out = vec![0f32; ow as usize * oh as usize * 3];
+     let rl = ow as usize * 3;
+@@ -1503,7 +1533,7 @@ pub fn develop_rgba8(
+     params: &DevelopParams,
+     parallel: bool,
+ ) -> Result<(u32, u32, Vec<u8>)> {
+-    let (crop, w, h) = output_dims(img, params)?;
++    let (crop, w, h) = output_dims(img, info, params)?;
+     let k = kernel(img, info, origin, params, crop);
+     let (w, h, o) = (w as usize, h as usize, params.orientation);
+     with_encoder8!(&params.curve, |enc| match params.tone.as_deref() {
+@@ -1544,7 +1574,7 @@ pub(crate) fn develop_staged(
+     rows: Option<&RowSource<'_>>,
+     camera: Option<&BandHook<'_>>,
+ ) -> Result<(u32, u32, u32, RawPixelData)> {
+-    let (crop, w, h) = output_dims(img, params)?;
++    let (crop, w, h) = output_dims(img, info, params)?;
+     let (w, h) = (w as usize, h as usize);
+     let o = if enc.oriented() { params.orientation } else { Orientation::Normal };
+     let finish = |first: usize, band: &mut [[f32; 3]]| {
+@@ -2325,6 +2355,40 @@ mod tests {
+         assert_eq!(auto_white_balance(&img, &info, (0, 0), [2.0, 1.0, 1.5, 1.0]), None);
+     }
+ 
++    #[test]
++    fn quarter_matches_average_of_linear_half_for_unclipped_bayer() {
++        let mut img = RawImage::new_u16(17, 15, 1, &Limits::default()).unwrap();
++        for (i, v) in img.u16_mut().iter_mut().enumerate() {
++            *v = ((i * 71) % 800 + 100) as u16;
++        }
++        let mut info = FrameInfo::new(17, 15, 12);
++        info.cfa = Some(CfaPattern::RGGB);
++        info.black_level = BlackLevel::uniform(64.0);
++        info.white_level = WhiteLevel::uniform(4095);
++        info.white_balance = WhiteBalance::from_multipliers(2.0, 1.0, 1.5, 1.0);
++
++        for origin in [(0, 0), (1, 0), (0, 1), (1, 1)] {
++            let crop = Rect::new(1, 1, 15, 13);
++            let half = DevelopParams::new(&info, Demosaic::HalfSize, crop);
++            let quarter = DevelopParams::new(&info, Demosaic::QuarterSize, crop);
++            let h = develop(&img, &info, origin, &half, false).unwrap();
++            let q = develop(&img, &info, origin, &quarter, true).unwrap();
++            assert_eq!((q.width, q.height), (3, 3));
++            let stride = h.width as usize * 3;
++            for y in 0..3 {
++                for x in 0..9 {
++                    let i = 2 * y * stride + 6 * (x / 3) + x % 3;
++                    let expected = (h.rgb[i] + h.rgb[i + 3] + h.rgb[i + stride] + h.rgb[i + stride + 3]) * 0.25;
++                    assert!((q.rgb[y * 9 + x] - expected).abs() < 1e-6);
++                }
++            }
++        }
++
++        info.cfa = None;
++        let quarter = DevelopParams::new(&info, Demosaic::QuarterSize, Rect::full(17, 15));
++        assert!(matches!(develop(&img, &info, (0, 0), &quarter, false), Err(Error::InvalidArgument(_))));
++    }
++
+     #[test]
+     fn fused_rgba8_matches_two_pass_for_all_orientations() {
+         let (w, h) = (37u32, 23u32);
+diff --git a/docs/python.md b/docs/python.md
+index 143e550..d7deb69 100644
+--- a/docs/python.md
++++ b/docs/python.md
+@@ -149,7 +149,7 @@ frame = raw.decode(
+     threads=None,                # worker threads for this decode (None = all cores)
+     region=None,                 # Rect / (x, y, width, height) / dict, sensor coordinates
+     crop=True,                   # RGB outputs: default crop; "active": raw outputs → active area
+-    demosaic="auto",             # best validated for the sensor (AHD on Bayer, edge-aware on X-Trans), or "bilinear" (fastest), "half-size" (2x2 binning), "edge-aware", "ahd" (Bayer, homogeneity-directed), "ppg" / "rcd" (Bayer, CPU only)
++    demosaic="auto",             # or "bilinear", "half-size" (2x2 binning), "quarter-size" (4x4 Bayer binning, CPU only), "edge-aware", "ahd", "ppg" or "rcd"
+     white_balance_multipliers=None,  # (r, g, b): replaces white_balance (RGB outputs, CPU only)
+     noise_reduction="auto",      # edge-aware smoothing: "off", "low", "medium", "high" (not auto: CPU only)
+     luma_noise_reduction=0.0,    # RGB outputs: brightness noise reduction, 0 (none) to 1; 0.5 moderate

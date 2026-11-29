@@ -5,11 +5,12 @@ import urllib.request
 import urllib.error
 from pathlib import Path
 from dataclasses import dataclass, field
-from typing import Callable, List, Dict, Optional, Tuple, Set
+from typing import Callable, List, Dict, Optional, Sequence, Tuple, Set
 from datetime import datetime
+from bisect import bisect_left
+from heapq import heapify, heappop, heappush
 import threading
 from collections import OrderedDict
-from queue import PriorityQueue, Empty
 from contextlib import contextmanager
 from html import escape as _h
 import xml.etree.ElementTree as ET
@@ -21,7 +22,7 @@ except Exception:
 
 import numpy as np
 from PIL import Image, ImageQt, ImageOps
-import rawpy
+import flashraw
 
 from PySide6.QtCore import (
     Qt,
@@ -72,8 +73,28 @@ except Exception:
     psutil = None
 
 
-CURRENT_VERSION = "1.0.0"
+CURRENT_VERSION = "1.1.0"
 MANIFEST_URL = "https://recu3125.com/simplerawpicker/manifest.json"
+
+# Smoothed 8-bit luma measured from the reference before/after grayscale ramp.
+_HDR_LUMA_LUT = (
+    0, 2, 4, 6, 9, 12, 15, 18, 21, 23, 26, 28, 30, 32, 34, 35,
+    37, 39, 41, 44, 47, 50, 53, 56, 58, 60, 62, 64, 65, 67, 68, 70,
+    71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 82, 83, 84, 85,
+    86, 87, 88, 89, 89, 90, 91, 92, 93, 93, 94, 95, 95, 96, 96, 97,
+    97, 98, 98, 98, 99, 99, 100, 101, 102, 102, 103, 104, 104, 105, 105, 106,
+    106, 107, 108, 109, 109, 110, 111, 111, 112, 112, 113, 113, 114, 115, 115, 116,
+    116, 117, 117, 118, 118, 119, 120, 120, 121, 121, 122, 122, 123, 123, 124, 124,
+    125, 125, 126, 127, 127, 128, 128, 128, 129, 129, 130, 130, 131, 131, 131, 132,
+    132, 132, 133, 133, 133, 134, 134, 135, 135, 135, 135, 136, 136, 137, 138, 138,
+    139, 139, 140, 140, 141, 141, 142, 142, 142, 143, 143, 144, 145, 146, 146, 147,
+    147, 148, 148, 149, 149, 150, 150, 151, 152, 153, 153, 154, 155, 155, 156, 156,
+    157, 157, 158, 159, 160, 160, 161, 162, 162, 163, 164, 164, 165, 166, 166, 167,
+    168, 168, 169, 170, 170, 171, 172, 173, 173, 174, 175, 176, 177, 178, 179, 179,
+    180, 181, 182, 183, 184, 185, 186, 187, 188, 189, 191, 192, 193, 194, 195, 196,
+    197, 198, 199, 200, 202, 203, 204, 205, 207, 208, 209, 211, 212, 214, 215, 217,
+    218, 220, 221, 223, 225, 227, 228, 230, 232, 234, 236, 238, 240, 243, 246, 248,
+)
 
 
 def theme_color(path: str) -> str:
@@ -105,6 +126,7 @@ def _ptime(label: str, warn_ms: float = 16.0):
 SUPPORTED_EXTS = {
     '.cr3', '.cr2', '.nef', '.arw', '.raf', '.dng', '.orf', '.rw2', '.srw', '.pef'
 }
+FILMSTRIP_LOAD_PRIORITY = 30
 
 
 def _list_paths_by_basename(folder: str, exts: Set[str]) -> Dict[str, List[str]]:
@@ -867,8 +889,13 @@ def _ratarr_to_tuple(v):
             return None
 
 def _exif_to_meta(exif, meta: Dict[str, str]):
+    try:
+        details = exif.get_ifd(0x8769)
+    except (AttributeError, KeyError, OSError, TypeError, ValueError):
+        details = {}
+
     def get(tagid):
-        return exif.get(tagid)
+        return details.get(tagid, exif.get(tagid))
     def updf(key, val):
         if val is None: return
         if not meta.get(key): meta[key] = val
@@ -978,6 +1005,32 @@ def _open_jpeg_transposed(path: str) -> Image.Image:
     except Exception: pass
     return img
 
+def _decode_flashraw(path: str, half: bool, cancel=None) -> Optional[Image.Image]:
+    try:
+        with flashraw.open(path) as raw:
+            options = dict(
+                output='rgba8', backend='simd', threads=4, cancel=cancel,
+                white_balance='as-shot', tone='linear', corruption_policy='strict',
+            )
+            demosaic = 'quarter-size' if half else 'bilinear'
+            try:
+                frame = raw.decode(demosaic=demosaic, **options)
+            except flashraw.InvalidArgumentError:
+                if not half:
+                    raise
+                demosaic = 'half-size'
+                frame = raw.decode(demosaic=demosaic, **options)
+            image = Image.fromarray(frame.array).convert('RGB')
+            if demosaic == 'quarter-size':
+                image.info['raw_preview_size'] = 'Quarter'
+            return image
+    except flashraw.CancelledError:
+        raise
+    except (flashraw.FlashRawError, OSError) as error:
+        _plog(f"FlashRaw could not decode {os.path.basename(path)}: {error}")
+        return None
+
+
 def load_half_pil(path: str) -> Optional[Image.Image]:
     ext = os.path.splitext(path)[1].lower()
     try:
@@ -987,15 +1040,7 @@ def load_half_pil(path: str) -> Optional[Image.Image]:
                 w, h = pil.size
                 pil = pil.resize((max(1,w//2), max(1,h//2)), Image.BILINEAR)
             return pil
-        with _ptime(f"rawpy half postprocess {os.path.basename(path)}", warn_ms=40):
-            with rawpy.imread(path) as raw:
-                rgb = raw.postprocess(
-                    use_camera_wb=True, no_auto_bright=True, half_size=True,
-                    output_bps=8, gamma=(2.222, 4.5),
-                    output_color=rawpy.ColorSpace.sRGB,
-                    demosaic_algorithm=rawpy.DemosaicAlgorithm.LINEAR
-                )
-            return Image.fromarray(rgb)
+        return _decode_flashraw(path, half=True)
     except Exception:
         return None
 
@@ -1004,15 +1049,7 @@ def load_full_pil(path: str) -> Optional[Image.Image]:
     try:
         if ext.lower() in {'.jpg', '.jpeg'}:
             return _open_jpeg_transposed(path)
-        with _ptime(f"rawpy full postprocess {os.path.basename(path)}", warn_ms=80):
-            with rawpy.imread(path) as raw:
-                rgb = raw.postprocess(
-                    use_camera_wb=True, no_auto_bright=True, half_size=False,
-                    output_bps=8, gamma=(2.222, 4.5),
-                    output_color=rawpy.ColorSpace.sRGB,
-                    demosaic_algorithm=rawpy.DemosaicAlgorithm.LINEAR
-                )
-            return Image.fromarray(rgb)
+        return _decode_flashraw(path, half=False)
     except Exception:
         return None
 
@@ -1034,9 +1071,8 @@ def _estimate_pil_bytes(pil: Optional[Image.Image]) -> int:
 
 def _jpeg_exif_as_meta(path: str) -> Dict[str, str]:
     meta: Dict[str, str] = {}
-    img = _open_jpeg_transposed(path)
-    exif = img.getexif()
-    _exif_to_meta(exif, meta)
+    with Image.open(path) as img:
+        _exif_to_meta(img.getexif(), meta)
     return meta
 
 def _piexif_fallback_meta(path: str) -> Dict[str, str]:
@@ -1053,43 +1089,33 @@ def _piexif_fallback_meta(path: str) -> Dict[str, str]:
 
 def _raw_meta_as_meta(path: str) -> Dict[str, str]:
     meta: Dict[str, str] = {}
+    fields = ('make', 'model', 'lens', 'fnumber', 'exp', 'iso', 'fl', 'dt')
     try:
-        with _ptime(f"raw meta read {os.path.basename(path)}", warn_ms=40):
-            with rawpy.imread(path) as raw:
-                m = getattr(raw, 'metadata', None)
-                if m:
-                    make  = getattr(m, 'make', None) or getattr(m, 'camera_make', None)
-                    model = getattr(m, 'model', None) or getattr(m, 'camera_model', None)
-                    lens  = getattr(m, 'lens', None) or getattr(m, 'lens_model', None)
-                    fno   = getattr(m, 'aperture', None)
-                    exp   = getattr(m, 'shutter', None)
-                    iso   = getattr(m, 'iso_speed', None) or getattr(m, 'iso', None)
-                    fl    = getattr(m, 'focal_length', None)
-                    ts    = getattr(m, 'timestamp', None)
-                    if make:  meta['make']  = str(make)
-                    if model: meta['model'] = str(model)
-                    if lens:  meta['lens']  = str(lens)
-                    if fno and float(fno) > 0:   meta['fnumber'] = f"{float(fno):.1f}"
-                    if exp and float(exp) > 0:   meta['exp'] = f"{float(exp):.6f}".rstrip('0').rstrip('.')
-                    if iso and float(iso) > 0:   meta['iso'] = str(int(float(iso)))
-                    if fl  and float(fl)  > 0:   meta['fl']  = f"{float(fl):g}mm"
-                    if ts:
-                        try:
-                            meta.setdefault('dt', datetime.fromtimestamp(int(ts)).strftime('%Y-%m-%d %H:%M:%S'))
-                        except Exception:
-                            pass
-                try:
-                    needed_fields = ('make', 'model', 'lens', 'fnumber', 'exp', 'iso', 'fl', 'dt')
-                    needs_thumb_exif = any(not meta.get(k) for k in needed_fields)
-                    if needs_thumb_exif:
-                        thumb = raw.extract_thumb()
-                        if getattr(thumb, 'format', None) == rawpy.ThumbFormat.JPEG:
-                            exif = Image.open(io.BytesIO(thumb.data)).getexif()
-                            _exif_to_meta(exif, meta)
-                except Exception:
-                    pass
-    except Exception:
+        with flashraw.open(path) as raw:
+            metadata = raw.metadata
+            exposure = metadata.exposure
+            values = {
+                0x010F: getattr(metadata.camera, 'make', None),
+                0x0110: getattr(metadata.camera, 'model', None),
+                0xA434: getattr(metadata.lens, 'model', None), 0x9003: metadata.capture_time,
+                0x829D: getattr(exposure, 'f_number', None), 0x829A: getattr(exposure, 'exposure_time', None),
+                0x8827: getattr(exposure, 'iso', None), 0x920A: getattr(exposure, 'focal_length', None),
+            }
+            _exif_to_meta({tag: value for tag, value in values.items() if value}, meta)
+            if any(not meta.get(field) for field in fields):
+                if exif_bytes := raw.exif_bytes:
+                    exif = Image.Exif()
+                    exif.load(b"Exif\x00\x00" + exif_bytes)
+                    _exif_to_meta(exif, meta)
+                if any(not meta.get(field) for field in fields):
+                    preview = raw.preview()
+                    if preview is not None and preview.data:
+                        with Image.open(io.BytesIO(preview.data)) as embedded:
+                            _exif_to_meta(embedded.getexif(), meta)
+    except (flashraw.FlashRawError, OSError, ValueError, AttributeError, TypeError, Image.DecompressionBombError):
         pass
+    if all(meta.get(k) for k in fields):
+        return meta
     ext = _piexif_fallback_meta(path)
     for k in ('make','model','lens','iso','fl','dt'):
         if not meta.get(k) and ext.get(k):
@@ -1109,30 +1135,21 @@ class Photo:
     rating: int = 0
     color_label: str = ""
     
-    xmp_loaded: bool = False  
-    is_dirty: bool = False    
-    is_saving: bool = False   
-    version: int = 0          
-    saving_version: int = 0   
+    xmp_loaded: bool = False
+    xmp_field_versions: Dict[str, int] = field(default_factory=dict, repr=False, compare=False)
+    version: int = 0
+    saved_version: int = 0
+    saving_version: Optional[int] = None
     lock: threading.Lock = field(default_factory=threading.Lock, repr=False, compare=False)
 
     def update_xmp(self, data: Dict):
-        """Update the in-memory state and set the dirty flag."""
+        """Track edits separately so a save cannot overwrite untouched XMP fields."""
         with self.lock:
-            changed = False
-            if 'rating' in data and self.rating != data['rating']:
-                self.rating = data['rating']
-                changed = True
-            if 'color_label' in data and self.color_label != data['color_label']:
-                self.color_label = data['color_label']
-                changed = True
-            if 'selected' in data and self.selected != data['selected']:
-                self.selected = data['selected']
-                changed = True
-
-            if changed:
-                self.version += 1
-                self.is_dirty = True
+            for name in ('rating', 'color_label', 'selected'):
+                if name in data and (not self.xmp_loaded or getattr(self, name) != data[name]):
+                    self.version += 1
+                    self.xmp_field_versions[name] = self.version
+                    setattr(self, name, data[name])
 
 class Catalog:
     def __init__(self, root: str):
@@ -1237,11 +1254,14 @@ class Catalog:
         return len(self.photos)
 
 class ImageView(QLabel):
+    zoom_requested = Signal()
+
     def __init__(self):
         super().__init__()
         self.setAlignment(Qt.AlignCenter)
         self.setText("Loading…")
         self._rendered_pixmap: Optional[QPixmap] = None
+        self._rendered_full = False
         self._pm_rect: QRect = QRect()
         self.loading: bool = False
         self._selected: bool = False
@@ -1266,12 +1286,13 @@ class ImageView(QLabel):
         self._hist_cache: Optional[np.ndarray] = None
         self.setAttribute(Qt.WA_OpaquePaintEvent, True)
         self._overlay_cache: Optional[Dict] = None
+        self._zebra_diagonal: Optional[np.ndarray] = None
         self._pil_half: Optional[Image.Image] = None
         self._pil_base: Optional[Image.Image] = None
-        self._hdr_lut = None
 
-    def set_rendered_pixmap(self, pixmap: Optional[QPixmap]):
+    def set_rendered_pixmap(self, pixmap: Optional[QPixmap], full: bool = False):
         self._rendered_pixmap = pixmap
+        self._rendered_full = full
         if pixmap and not pixmap.isNull():
             area = self.contentsRect()
             dpr = self.devicePixelRatioF()
@@ -1336,16 +1357,17 @@ class ImageView(QLabel):
         return self._pil_full
 
     def _pick_src_pil(self) -> Optional[Image.Image]:
-        base = self._pil_base or self._pil_full or self._pil_half
-        if base is None:
-            return None
-        if self._mode == 'fit' and self._pm_rect.isValid():
-            s = self._pm_rect.height() / float(base.height) if base.height > 0 else 1.0
-        else:
-            s = self._zoom
-        if s <= 0.75 and self._pil_half is not None:
-            return self._pil_half
-        return self._pil_full or self._pil_half
+        if self._mode == 'zoom' or self._fit_uses_full():
+            return self._pil_full or self._pil_half
+        return self._pil_half or self._pil_full
+
+    def _fit_uses_full(self) -> bool:
+        return self._pil_full is not None
+
+    def _displayed_source(self) -> Optional[Image.Image]:
+        if self._rendered_pixmap and not self.show_hdr:
+            return self._pil_full if self._rendered_full else self._pil_half
+        return self._pick_src_pil()
 
     def set_zebra_enabled(self, enabled: bool):
         if self.show_zebra == enabled:
@@ -1537,7 +1559,7 @@ class ImageView(QLabel):
                     painter.drawPixmap(target_rect, self._rendered_pixmap, self._rendered_pixmap.rect())
 
         else:
-            src = self._pil_half or self._pil_full
+            src = self._pick_src_pil()
             if src:
                 geom = self._visible_geometry(src_pil=src)
                 if geom:
@@ -1559,18 +1581,9 @@ class ImageView(QLabel):
                         roi = src.crop(box).resize((tw, th), resize_filter)
 
                         if self.show_hdr:
-                            if self._hdr_lut is None:
-                                gamma = 0.6
-                                lut_array = np.zeros(256, dtype=np.float32)
-                                for i in range(256):
-                                    x = i / 255.0
-                                    if x <= 0.5: lut_array[i] = 0.5 * pow(x / 0.5, gamma)
-                                    else: lut_array[i] = 1.0 - 0.5 * pow((1.0 - x) / 0.5, gamma)
-                                self._hdr_lut = (lut_array * 255.0).astype(np.uint8).tolist()
-
                             ycbcr = roi.convert('YCbCr')
                             y, cb, cr = ycbcr.split()
-                            y = y.point(self._hdr_lut)
+                            y = y.point(_HDR_LUMA_LUT)
                             roi = Image.merge('YCbCr', (y, cb, cr)).convert('RGB')
 
                         qimg = ImageQt.ImageQt(roi)
@@ -1587,6 +1600,15 @@ class ImageView(QLabel):
             painter.setPen(Qt.white); f = painter.font(); f.setPointSize(f.pointSize()+6); f.setBold(True); painter.setFont(f)
             painter.drawText(self.rect(), Qt.AlignCenter, "Loading…")
                
+    def _zebra_stripes(self, height: int, width: int) -> np.ndarray:
+        if self._zebra_diagonal is None or self._zebra_diagonal.shape != (height, width):
+            rows = np.arange(height, dtype=np.uint8)
+            cols = np.arange(width, dtype=np.uint8)
+            self._zebra_diagonal = (rows[:, None] + cols) & 15
+        # Fractional phases leave the same integer pixels inside each stripe.
+        phase = int(self._zebra_phase) % 16
+        return ((self._zebra_diagonal + phase) & 15) < 8
+
     def _draw_overlays(self, painter: QPainter):
         src = self._pick_src_pil()
         if src is None:
@@ -1628,9 +1650,7 @@ class ImageView(QLabel):
         H, W = self._overlay_cache["shape"][:2]
         overlay = np.zeros((H, W, 4), dtype=np.uint8)
         if need_zebra:
-            yy, xx = np.indices((H, W))
-            period = 16; duty = 8; phase = self._zebra_phase
-            stripe = ((xx + yy + phase) % period) < duty
+            stripe = self._zebra_stripes(H, W)
             mh = self._overlay_cache["mask_hi"]
             ml = self._overlay_cache["mask_lo"]
             overlay[mh & stripe] = [255, 39, 39, 255]
@@ -1649,6 +1669,8 @@ class ImageView(QLabel):
         delta = e.angleDelta().y()
         if delta == 0:
             return
+        if delta > 0 and self._pil_full is None:
+            self.zoom_requested.emit()
 
         if pm is None and self._pil_base is None:
             step = 1 if delta > 0 else -1
@@ -1792,11 +1814,6 @@ class Filmstrip(QWidget):
         h = self.height() - margin*2
         w = int(h * 1.5)
 
-        thumbs: List[Optional[QPixmap]] = []
-        for it in self.items:
-            pm = self.loader(it['path'], h)
-            thumbs.append(pm)
-
         widths = [w] * len(self.items)
 
         cur_idx = next((i for i, it in enumerate(self.items) if it.get('current')), 0)
@@ -1811,22 +1828,25 @@ class Filmstrip(QWidget):
         for i in range(cur_idx-1, -1, -1):
             w = widths[i]
             r = QRect(x_left - w, y, w, h)
-            self._draw_thumb(p, r, thumbs[i], self.items[i])
+            self._draw_thumb(p, r, self.items[i])
             self.rects.append((r, self.items[i]['path']))
             x_left = r.left() - margin
 
-        self._draw_thumb(p, cur_rect, thumbs[cur_idx], self.items[cur_idx])
+        self._draw_thumb(p, cur_rect, self.items[cur_idx])
         self.rects.append((cur_rect, self.items[cur_idx]['path']))
 
         x_right = cur_left + cur_w + margin
         for i in range(cur_idx+1, len(self.items)):
             w = widths[i]
             r = QRect(x_right, y, w, h)
-            self._draw_thumb(p, r, thumbs[i], self.items[i])
+            self._draw_thumb(p, r, self.items[i])
             self.rects.append((r, self.items[i]['path']))
             x_right = r.right() + 1 + margin
 
-    def _draw_thumb(self, p: QPainter, r: QRect, pm: Optional[QPixmap], it: Dict):
+    def _draw_thumb(self, p: QPainter, r: QRect, it: Dict):
+        if not r.intersects(self.rect()):
+            return
+        pm = self.loader(it['path'], r.height())
         p.fillRect(r, theme_qcolor('bg.elevated'))
 
         if pm is not None and not pm.isNull():
@@ -1943,12 +1963,12 @@ class Filmstrip(QWidget):
 class LoaderSignals(QObject):
     loaded = Signal(str, str)
     meta = Signal(str, dict)
-    xmp = Signal(str, dict)
+    xmp = Signal(object, dict)
     load_failed = Signal(str, str)
-    xmp_saved = Signal(str)
+    xmp_saved = Signal(str, bool)
     xmp_save_failed = Signal(str)
     thumb_ready = Signal(str, int, object)
-    resized_pixmap_ready = Signal(str, QSize, object)
+    resized_pixmap_ready = Signal(str, QSize, object, bool)
 
 @dataclass
 class AppSettings:
@@ -2133,6 +2153,17 @@ class ExportWorker(QObject):
             dest_jpeg_count=dest_jpeg_count,
         )
 
+@dataclass
+class RunningPreview:
+    priority: Optional[int]
+    token: flashraw.CancelToken = field(default_factory=flashraw.CancelToken)
+    cancellable: bool = True
+
+    @property
+    def cancelled(self):
+        return self.token.cancelled
+
+
 class CullingWidget(QWidget):
     status_message = Signal(str, int)
     export_requested = Signal()
@@ -2142,6 +2173,7 @@ class CullingWidget(QWidget):
         self.settings = settings
 
         self.view = ImageView()
+        self.view.zoom_requested.connect(self._request_current_full)
         self.filmstrip = Filmstrip(loader=self._filmstrip_loader, on_click=self._on_filmstrip_click, height=104)
 
         self.meta_bar = QWidget(); self.meta_bar.setObjectName("metaBar")
@@ -2179,12 +2211,13 @@ class CullingWidget(QWidget):
 
         self.catalog = Catalog(root)
         self._selected_count = sum(1 for p in self.catalog.photos if p.selected)
+        self._selected_indices: Optional[List[int]] = None
         self.idx = 0
         self.selected_view_only = False
 
         self.pil_full_cache: OrderedDict[str, Image.Image] = OrderedDict()
         self.pil_half_cache: OrderedDict[str, Image.Image] = OrderedDict()
-        self.resized_pixmap_cache: OrderedDict[Tuple[str, int, int], QPixmap] = OrderedDict()
+        self.resized_pixmap_cache: OrderedDict[Tuple[str, int, int, bool], QPixmap] = OrderedDict()
         self.cache_resized_limit = 32
         self.cache_full_limit = 32
         self.cache_half_limit = 64
@@ -2205,18 +2238,28 @@ class CullingWidget(QWidget):
         self.signals.thumb_ready.connect(self._on_thumb_ready)
         self.signals.resized_pixmap_ready.connect(self._on_resized_pixmap_ready)
 
-        self._taskq: PriorityQueue = PriorityQueue()
+        self._taskq = []
+        self._task_ready = threading.Condition()
+        self._pending_tasks: Dict[Tuple, Tuple[Optional[int], int]] = {}
         self._task_counter = 0
         self._loader_stop = False
+        self._running_tasks = 0
+        self._full_running = 0
+        self._running_previews: Dict[Tuple, RunningPreview] = {}
+        self._filmstrip_running = False
+        self._missing_embedded_thumbs: Set[str] = set()
+        self._load_path: Optional[str] = None
+        self._load_plan_path: Optional[str] = None
+        self._last_preview_index: Optional[int] = None
+        self._preview_direction = 1
+        self._last_input_ts = 0.0
         default_workers = max(2, min(32, (os.cpu_count() or 4) - 1))
         self._num_workers = int(workers) if (workers and workers > 0) else default_workers
+        self._preview_limit = min(2, self._num_workers)
         self._loader_threads: List[threading.Thread] = []
         for i in range(self._num_workers):
             t = threading.Thread(target=self._loader_loop, daemon=True, name=f"loader-{i}")
             t.start(); self._loader_threads.append(t)
-
-        self._full_lock = threading.Lock()
-        self._full_running = 0
 
         self.selections_path = os.path.join(root, 'selections.json')
         self._load_selections() 
@@ -2227,9 +2270,6 @@ class CullingWidget(QWidget):
         self.autosave_timer.timeout.connect(self.save_all_dirty_files)
         self.autosave_interval_timer.timeout.connect(self.save_all_dirty_files)
         self.autosave_interval_timer.start()
-
-        self._pending_tasks = set()
-        self._pending_lock = threading.Lock()
 
 
         self._schedule_timer = QTimer(self); self._schedule_timer.setSingleShot(True)
@@ -2242,7 +2282,6 @@ class CullingWidget(QWidget):
         self._heavy_load_scheduler = QTimer(self); self._heavy_load_scheduler.setSingleShot(True)
         self._heavy_load_scheduler.setInterval(80); self._heavy_load_scheduler.timeout.connect(self._schedule_heavy_load)
 
-        self._last_input_ts = 0.0
         self._meta_cache: Dict[str, Dict[str,str]] = {}
 
         self.zebra_toggled = False
@@ -2387,27 +2426,25 @@ class CullingWidget(QWidget):
             self.badge_filter.setObjectName("badgeGhost")
         self.badge_filter.style().unpolish(self.badge_filter); self.badge_filter.style().polish(self.badge_filter)
 
-    def _active_indices(self) -> List[int]:
-        if not self.catalog.photos:
-            return []
+    def _active_indices(self) -> Sequence[int]:
         if not self.selected_view_only:
-            return list(range(len(self.catalog.photos)))
-        return [i for i, ph in enumerate(self.catalog.photos) if ph.selected]
+            return range(len(self.catalog.photos))
+        if self._selected_indices is None:
+            self._selected_indices = [i for i, ph in enumerate(self.catalog.photos) if ph.selected]
+        return self._selected_indices
 
-    def _current_position(self, indices: Optional[List[int]] = None) -> int:
+    def _current_position(self, indices: Optional[Sequence[int]] = None) -> int:
         indices = indices if indices is not None else self._active_indices()
-        if not indices:
-            return -1
-        try:
-            return indices.index(self.idx)
-        except ValueError:
-            return -1
+        if isinstance(indices, range):
+            return indices.index(self.idx) if self.idx in indices else -1
+        pos = bisect_left(indices, self.idx)
+        return pos if pos < len(indices) and indices[pos] == self.idx else -1
 
     def _update_view_after_selection_change(self, reference_index: Optional[int] = None):
         if not self.selected_view_only:
             return
 
-        indices = [i for i, ph in enumerate(self.catalog.photos) if ph.selected]
+        indices = self._active_indices()
         if not indices:
             self.selected_view_only = False
             self._update_filter_badge()
@@ -2416,14 +2453,11 @@ class CullingWidget(QWidget):
                 self.idx = max(0, min(self.idx, len(self.catalog.photos) - 1))
             return
 
-        if self.idx in indices:
+        if self._current_position(indices) >= 0:
             return
 
         ref = reference_index if reference_index is not None else self.idx
-        next_idx = next((i for i in indices if i >= ref), None)
-        if next_idx is None:
-            next_idx = indices[-1]
-        self.idx = next_idx
+        self.idx = indices[min(bisect_left(indices, ref), len(indices) - 1)]
 
     def eventFilter(self, obj, ev: QEvent):
         if ev.type() in (QEvent.Type.KeyPress, QEvent.Type.Wheel, QEvent.Type.MouseButtonPress):
@@ -2491,72 +2525,42 @@ class CullingWidget(QWidget):
             return False
         restored = False
         with photo_obj.lock:
-            if photo_obj.saving_version == version and photo_obj.is_saving:
-                photo_obj.is_saving = False
-                photo_obj.is_dirty = True
-                photo_obj.saving_version = version
+            if photo_obj.saving_version == version:
+                photo_obj.saving_version = None
                 restored = True
         return restored
 
     def _flush_queue(self, preserve_metadata: bool = True, preserve_keys: Optional[Set[Tuple]] = None):
-        flushed = 0
-        preserved: List[Tuple] = []
-        preserved_plan = 0
-        preserved_metadata = 0
-        restores = 0
-        preserve_set = set(preserve_keys) if preserve_keys is not None else None
-        with self._pending_lock:
-            pending_before = len(self._pending_tasks)
-        try:
-            while True:
-                item = self._taskq.get_nowait()
-                _, _, fn, args = item
+        with self._task_ready:
+            retained = []
+            for item in self._taskq:
+                priority, order, key, fn, args = item
+                if key is not None and self._pending_tasks.get(key) != (priority, order):
+                    continue
                 is_save_task = self._is_metadata_save_task(fn, args)
-                task_key = getattr(fn, "_srp_task_key", None)
-                keep_for_plan = preserve_set is not None and task_key in preserve_set
+                keep_for_plan = preserve_keys is not None and key in preserve_keys
                 if keep_for_plan or (preserve_metadata and is_save_task):
-                    preserved.append(item)
-                    if keep_for_plan:
-                        preserved_plan += 1
-                    if preserve_metadata and is_save_task:
-                        preserved_metadata += 1
+                    retained.append(item)
                 else:
-                    if is_save_task and self._restore_cancelled_save_task(args):
-                        restores += 1
-                    if task_key is not None:
-                        with self._pending_lock:
-                            self._pending_tasks.discard(task_key)
-                    flushed += 1
-                try:
-                    self._taskq.task_done()
-                except Exception:
-                    pass
-        except Empty:
-            pass
-        for item in preserved:
-            self._taskq.put(item)
-        if preserve_set is None:
-            cleared_pending = pending_before
-            with self._pending_lock:
-                self._pending_tasks.clear()
-        else:
-            with self._pending_lock:
-                pending_after = len(self._pending_tasks)
-            cleared_pending = max(0, pending_before - pending_after)
-        _plog(
-            f"flush queue: removed={flushed}, preserved_plan={preserved_plan}, "
-            f"preserved_metadata={preserved_metadata}, restored={restores}, "
-            f"cleared_pending={cleared_pending}"
-        )
+                    if is_save_task:
+                        self._restore_cancelled_save_task(args)
+                    if key is not None:
+                        del self._pending_tasks[key]
+            _plog(f"flush queue: removed={len(self._taskq) - len(retained)}, preserved={len(retained)}")
+            self._taskq = retained
+            heapify(self._taskq)
+            self._task_ready.notify_all()
         
     def _recalculate_selected_count(self):
         self._selected_count = sum(1 for x in self.catalog.photos if x.selected)
+        self._selected_indices = None
 
     def _apply_selection_change(self, previous: bool, current: bool):
         prev = bool(previous)
         cur = bool(current)
         if prev == cur:
             return
+        self._selected_indices = None
         self._selected_count += 1 if cur else -1
         self._selected_count = max(0, min(self._selected_count, len(self.catalog.photos)))
 
@@ -2564,27 +2568,117 @@ class CullingWidget(QWidget):
         self.badge_selected.setText(f"Selected: {self._selected_count}")
         self.badge_selected.repaint()
 
+    def _preempt_for_preview(self, key: Tuple, priority: int):
+        if key[0] != self._load_path and self._load_plan_path != self._load_path:
+            return
+        is_raw = os.path.splitext(key[0])[1].lower() in SUPPORTED_EXTS
+        if (self._running_tasks < self._num_workers
+                and (not is_raw or len(self._running_previews) < self._preview_limit)):
+            return
+        if any(preview.cancelled for preview in self._running_previews.values()):
+            return
+        candidates = (
+            preview for preview in self._running_previews.values()
+            if preview.cancellable and (preview.priority is None or preview.priority > priority)
+        )
+        victim = max(candidates, key=lambda preview: (preview.priority is None, preview.priority or 0), default=None)
+        if victim is not None:
+            victim.token.cancel()
+
+    def _take_loader_task(self):
+        with self._task_ready:
+            while not self._loader_stop:
+                blocked = []
+                task = None
+                hot = self._is_user_hot()
+                full_limit = 1 if hot else max(1, min(3, self._num_workers // 2))
+                while self._taskq:
+                    item = heappop(self._taskq)
+                    priority, order, key, _, _ = item
+                    if key is not None and self._pending_tasks.get(key) != (priority, order):
+                        continue
+                    full = key is not None and key[1] == 'full'
+                    prefetch = full and key[0] != self._load_path
+                    if prefetch and self._load_plan_path != self._load_path:
+                        del self._pending_tasks[key]
+                        continue
+                    # Leave blocked RAW jobs queued so preview workers can take other work.
+                    if full and (self._full_running >= full_limit or (prefetch and hot and self._num_workers == 1)):
+                        blocked.append(item)
+                        continue
+                    filmstrip = priority == FILMSTRIP_LOAD_PRIORITY
+                    reserve_worker = self._num_workers > 1 and self._running_tasks >= self._num_workers - 1
+                    preview = (key is not None and key[1] == 'half'
+                               and os.path.splitext(key[0])[1].lower() in SUPPORTED_EXTS)
+                    if (preview and priority != FILMSTRIP_LOAD_PRIORITY
+                            and key[0] != self._load_path and self._load_plan_path != self._load_path):
+                        blocked.append(item)
+                        continue
+                    if preview and len(self._running_previews) >= self._preview_limit:
+                        self._preempt_for_preview(key, priority)
+                        blocked.append(item)
+                        continue
+                    if filmstrip and (hot or reserve_worker or self._filmstrip_running):
+                        blocked.append(item)
+                        continue
+                    if key is not None and key[1] == 'extract_thumb' and (key[0], 'half') in self._pending_tasks:
+                        blocked.append(item)
+                        continue
+                    if reserve_worker and self._filmstrip_running and key is not None:
+                        if key[1] in ('half', 'full') and key[0] != self._load_path:
+                            blocked.append(item)
+                            continue
+                    if key is not None:
+                        self._pending_tasks[key] = (None, order)
+                    self._running_tasks += 1
+                    if full:
+                        self._full_running += 1
+                    if filmstrip:
+                        self._filmstrip_running = True
+                    if preview:
+                        self._running_previews[key] = RunningPreview(priority)
+                    task = item, full, filmstrip
+                    break
+                for item in blocked:
+                    heappush(self._taskq, item)
+                if task is not None:
+                    return task
+                self._task_ready.wait(timeout=0.1 if blocked and hot else None)
+        return None
+
     def _loader_loop(self):
-        while not self._loader_stop:
-            try:
-                prio, _, fn, args = self._taskq.get(timeout=0.2)
-            except Empty:
-                continue
+        while (task := self._take_loader_task()) is not None:
+            (_, _, key, fn, args), full, filmstrip = task
             try:
                 fn(*args)
             except Exception as e:
                 print("Loader error:", e)
             finally:
-                try: self._taskq.task_done()
-                except Exception: pass
+                with self._task_ready:
+                    if key is not None:
+                        del self._pending_tasks[key]
+                    self._running_tasks -= 1
+                    if full:
+                        self._full_running -= 1
+                    if filmstrip:
+                        self._filmstrip_running = False
+                    preview = self._running_previews.pop(key, None)
+                    if (preview is not None and preview.cancelled
+                            and preview.priority is not None and self._get_pil_full_cached(key[0]) is None):
+                        self._post_task(preview.priority, fn, *args, key=key)
+                    self._task_ready.notify_all()
 
-    def _post_task(self, priority: int, fn, *args):
-        self._task_counter += 1
-        self._taskq.put((priority, self._task_counter, fn, args))
-        if _prof_enabled():
-            try: qsz = self._taskq.qsize()
-            except Exception: qsz = -1
-            _plog(f"enqueue prio={priority} qsize={qsz}")
+    def _post_task(self, priority: int, fn, *args, key: Optional[Tuple] = None):
+        with self._task_ready:
+            self._task_counter += 1
+            if key is not None:
+                self._pending_tasks[key] = (priority, self._task_counter)
+            heappush(self._taskq, (priority, self._task_counter, key, fn, args))
+            if key is not None and key[1] == 'half':
+                self._preempt_for_preview(key, priority)
+            self._task_ready.notify()
+            if _prof_enabled():
+                _plog(f"enqueue prio={priority} qsize={len(self._taskq)}")
 
     def _touch(self, od: OrderedDict, key, limit: int):
         if key in od: od.move_to_end(key)
@@ -2671,84 +2765,92 @@ class CullingWidget(QWidget):
             self._cache_item_sizes[('half', path)] = size
             self._cache_estimated_bytes += size
             self._enforce_cache_limits_locked('half', self.cache_half_limit)
-    def _put_resized_pixmap(self, path: str, size: QSize, pixmap: QPixmap):
-        key = (path, size.width(), size.height())
+    def _get_resized_pixmap(self, path: str, size: QSize, full: bool = False) -> Optional[QPixmap]:
+        key = (path, size.width(), size.height(), full)
+        with self.cache_lock:
+            return self.resized_pixmap_cache.get(key)
+
+    def _put_resized_pixmap(self, path: str, size: QSize, pixmap: QPixmap, full: bool = False):
+        key = (path, size.width(), size.height(), full)
         with self.cache_lock:
             self.resized_pixmap_cache[key] = pixmap; self._touch(self.resized_pixmap_cache, key, self.cache_resized_limit)
 
     def _enqueue(self, priority: int, key: Tuple, fn, *args):
-        with self._pending_lock:
-            if key in self._pending_tasks: return
-            self._pending_tasks.add(key)
-        def _wrap(*a):
-            try: fn(*a)
-            finally:
-                with self._pending_lock:
-                    self._pending_tasks.discard(key)
-        setattr(_wrap, "_srp_task_key", key)
-        setattr(_wrap, "_srp_task_origin", fn)
-        self._post_task(priority, _wrap, *args)
+        with self._task_ready:
+            pending = self._pending_tasks.get(key)
+            if pending is not None:
+                queued_priority, _ = pending
+                if queued_priority is None:
+                    preview = self._running_previews.get(key)
+                    if preview is not None and (preview.priority is None or priority < preview.priority):
+                        preview.priority = priority
+                    return
+                if queued_priority <= priority:
+                    return
+            self._post_task(priority, fn, *args, key=key)
 
     def _enqueue_load(self, path: str, kind: str, priority: int):
         key = (path, kind); self._enqueue(priority, key, self._worker_entry, path, kind)
     def _enqueue_meta(self, path: str):
         key = (path, 'meta'); self._enqueue(-89, key, self._worker_entry, path, 'meta')
-    def _enqueue_xmp(self, path: str, priority: int):
-        key = (path, 'xmp'); self._enqueue(priority, key, self._worker_entry, path, 'xmp')
     def _enqueue_thumb(self, path: str, target_h: int, priority: int):
+        if (path, target_h) in self._pm_thumb_cache:
+            return
         key = (path, 'thumb', target_h); self._enqueue(priority, key, self._worker_build_thumb, path, target_h)
-    def _enqueue_extract_thumb(self, path: str, target_h: int, priority: int):
-        key = (path, 'extract_thumb', target_h); self._enqueue(priority, key, self._worker_extract_thumb, path, target_h)
-    def _enqueue_build_resized_pixmap(self, path: str, size: QSize, priority: int):
-        key = (path, 'resized_pixmap', size.width(), size.height())
-        self._enqueue(priority, key, self._worker_build_resized_pixmap, path, size)
+    def _enqueue_build_resized_pixmap(self, path: str, size: QSize, priority: int, full: bool = False):
+        if self._get_resized_pixmap(path, size, full) is not None:
+            return
+        key = (path, 'resized_full_pixmap' if full else 'resized_pixmap', size.width(), size.height())
+        self._enqueue(priority, key, self._worker_build_resized_pixmap, path, size, full)
 
     def _worker_entry(self, path: str, kind: str):
         if kind == 'half':
             with _ptime(f"worker half postprocess {os.path.basename(path)}", warn_ms=40):
-                pil = load_half_pil(path)
-            if pil is None:
-                self.signals.load_failed.emit(path, 'half')
-            else:
-                self._put_pil_half(path, pil)
-            self.signals.loaded.emit(path, 'half')
-        elif kind == 'full':
-            self._acquire_full_slot()
-            try:
-                with _ptime(f"worker full postprocess {os.path.basename(path)}", warn_ms=80):
-                    pil = load_full_pil(path)
-                if pil is None:
-                    self.signals.load_failed.emit(path, 'full')
+                preview = self._running_previews.get((path, kind))
+                if preview is None:
+                    pil = load_half_pil(path)
                 else:
-                    self._put_pil_full(path, pil)
-                self.signals.loaded.emit(path, 'full')
-            finally:
-                self._release_full_slot()
+                    try:
+                        pil = _decode_flashraw(path, half=True, cancel=preview.token)
+                    except flashraw.CancelledError:
+                        return
+            with self._task_ready:
+                if preview is not None:
+                    preview.cancellable = False
+                    if preview.cancelled:
+                        return
+                if pil is None:
+                    self.signals.load_failed.emit(path, 'half')
+                else:
+                    self._put_pil_half(path, pil)
+                self.signals.loaded.emit(path, 'half')
+        elif kind == 'full':
+            with _ptime(f"worker full postprocess {os.path.basename(path)}", warn_ms=80):
+                pil = load_full_pil(path)
+            if pil is None:
+                self.signals.load_failed.emit(path, 'full')
+            else:
+                self._put_pil_full(path, pil)
+            self.signals.loaded.emit(path, 'full')
         elif kind == 'meta':
             with _ptime(f"worker meta {os.path.basename(path)}", warn_ms=40):
                 m = self._read_metadata_heavy(path)
             pil = self._get_pil_full_cached(path) or self._get_pil_half_cached(path)
             if pil and 'size' not in m: m['size'] = f"{pil.size[0]}x{pil.size[1]}"
             self.signals.meta.emit(path, m)
-        elif kind == 'xmp':
-            with _ptime(f"worker xmp {os.path.basename(path)}", warn_ms=10):
-                xmp_data = read_xmp_sidecar(path)
-            if xmp_data:
-                self.signals.xmp.emit(path, xmp_data)
 
-    def _acquire_full_slot(self):
-        while not self._loader_stop:
-            with self._full_lock:
-                limit = 1 if self._is_user_hot(300.0) else max(1, min(3, self._num_workers // 2))
-                if self._full_running < limit:
-                    self._full_running += 1; return
-            time.sleep(0.03)
+    def _worker_read_xmp(self, photo: Photo):
+        with photo.lock:
+            if photo.xmp_loaded:
+                return
+        with _ptime(f"worker xmp {os.path.basename(photo.path)}", warn_ms=10):
+            data = read_xmp_sidecar(photo.path)
+        self.signals.xmp.emit(photo, data)
 
-    def _release_full_slot(self):
-        with self._full_lock: self._full_running = max(0, self._full_running - 1)
-
-    def _worker_build_resized_pixmap(self, path: str, bounding_box_size: QSize):
-        pil = self._get_pil_half_cached(path) or self._get_pil_full_cached(path)
+    def _worker_build_resized_pixmap(self, path: str, bounding_box_size: QSize, full: bool = False):
+        if self._get_resized_pixmap(path, bounding_box_size, full) is not None:
+            return
+        pil = self._get_pil_full_cached(path) if full else self._get_pil_half_cached(path)
         if pil is None:
             _plog(f"[!!!] build_resized_pixmap FAILED for {os.path.basename(path)}")
             return
@@ -2778,7 +2880,7 @@ class CullingWidget(QWidget):
                 print(f"Error resizing image for {path}: {e}")
                 return
 
-        self.signals.resized_pixmap_ready.emit(path, bounding_box_size, qimg)
+        self.signals.resized_pixmap_ready.emit(path, bounding_box_size, qimg, full)
 
 
     def _worker_build_thumb(self, path: str, target_h: int):
@@ -2792,17 +2894,28 @@ class CullingWidget(QWidget):
             except Exception: thumb = pil
         self.signals.thumb_ready.emit(path, target_h, thumb)
 
-    def _worker_extract_thumb(self, path: str, target_h: int):
+    def _worker_extract_thumb(self, path: str, target_h: int, current_path: str):
+        if self._get_pil_half_cached(path) is not None or self._get_pil_full_cached(path) is not None:
+            self._worker_build_thumb(path, target_h)
+            return
         try:
-            with rawpy.imread(path) as raw:
-                thumb = raw.extract_thumb()
-                if thumb.format != rawpy.ThumbFormat.JPEG: return
-                pil_thumb = Image.open(io.BytesIO(thumb.data))
-                pil_thumb.thumbnail((pil_thumb.width, target_h), Image.BILINEAR)
-                self.signals.thumb_ready.emit(path, target_h, pil_thumb)
-        except Exception as e:
-            if 'No thumbnail' in str(e): pass
-            else: print(f"Error extracting thumb for {os.path.basename(path)}: {e}")
+            with flashraw.open(path) as raw:
+                embedded_preview = raw.preview()
+            if embedded_preview is not None and embedded_preview.data:
+                with Image.open(io.BytesIO(embedded_preview.data)) as embedded:
+                    exif = embedded.getexif()
+                    if 274 not in exif:
+                        exif[274] = embedded_preview.info.orientation
+                    preview = ImageOps.exif_transpose(embedded)
+                preview.thumbnail((preview.width, target_h), Image.BILINEAR)
+                self.signals.thumb_ready.emit(path, target_h, preview)
+                return
+        except (flashraw.FlashRawError, OSError, ValueError, Image.DecompressionBombError) as e:
+            _plog(f"embedded thumbnail unavailable for {os.path.basename(path)}: {e}")
+        with self._task_ready:
+            self._missing_embedded_thumbs.add(path)
+            if self._load_path == current_path and path not in self._load_failures:
+                self._enqueue_load(path, 'half', FILMSTRIP_LOAD_PRIORITY)
 
     def _read_metadata_heavy(self, path: str) -> Dict[str, str]:
         ext = os.path.splitext(path)[1].lower(); meta: Dict[str, str] = {}
@@ -2832,18 +2945,21 @@ class CullingWidget(QWidget):
         self.meta_left.setText(html)
 
     def _update_metadata(self, path: str):
-        m_dyn: Dict[str, str] = {}
-        pil_full = self._get_pil_full_cached(path); pil_half = self._get_pil_half_cached(path)
-        if pil_full is not None: m_dyn['size'] = f"{pil_full.size[0]}x{pil_full.size[1]}"
-        elif pil_half is not None: m_dyn['size'] = f"(Half) {pil_half.size[0]}x{pil_half.size[1]}"
-        try:
-            st = os.stat(path)
-            m_dyn.setdefault('dt', datetime.fromtimestamp(getattr(st, 'st_mtime', st.st_mtime)).strftime('%Y-%m-%d %H:%M:%S'))
-        except Exception: pass
         m_heavy = self._meta_cache.get(path)
-        if not m_heavy: self._enqueue_meta(path); m_heavy = {}
-        m_final = dict(m_heavy); m_final.pop('size', None); m_final.update(m_dyn)
-        if m_heavy.get('dt'): m_final['dt'] = m_heavy['dt']
+        if m_heavy is None:
+            self._enqueue_meta(path)
+            m_heavy = {}
+        m_final = dict(m_heavy)
+        m_final.pop('size', None)
+        displayed = self.view._displayed_source()
+        if displayed is not None:
+            prefix = ''
+            if displayed is self.view._pil_half:
+                prefix = f"({displayed.info.get('raw_preview_size', 'Half')}) "
+            m_final['size'] = f"{prefix}{displayed.width}x{displayed.height}"
+        current = self._current()
+        if not m_final.get('dt') and current and current.path == path:
+            m_final['dt'] = f"Modified {current.timestamp:%Y-%m-%d %H:%M:%S}"
         self._set_meta_label(m_final)
 
     def show_help(self):
@@ -2864,11 +2980,11 @@ class CullingWidget(QWidget):
         pos = self._current_position(indices)
         if pos < 0:
             self.idx = indices[0]
-            self._show_current(); self._heavy_load_scheduler.start()
+            self._show_current()
             return
         if pos + 1 < len(indices):
             self.idx = indices[pos + 1]
-            self._show_current(); self._heavy_load_scheduler.start()
+            self._show_current()
 
     def prev_photo(self):
         indices = self._active_indices()
@@ -2877,19 +2993,16 @@ class CullingWidget(QWidget):
         pos = self._current_position(indices)
         if pos < 0:
             self.idx = indices[0]
-            self._show_current(); self._heavy_load_scheduler.start()
+            self._show_current()
             return
         if pos > 0:
             self.idx = indices[pos - 1]
-            self._show_current(); self._heavy_load_scheduler.start()
+            self._show_current()
 
     def _load_xmp_if_needed(self, photo: Photo):
         """Schedule a read from disk if the photo's XMP data is not loaded yet."""
-        with photo.lock:
-            if photo.xmp_loaded:
-                return
-            photo.xmp_loaded = True
-        self._enqueue_xmp(photo.path, priority=-95)
+        if not photo.xmp_loaded:
+            self._enqueue(-95, (photo.path, 'xmp'), self._worker_read_xmp, photo)
 
     def toggle_select(self):
         p = self._current()
@@ -3005,7 +3118,8 @@ class CullingWidget(QWidget):
         for i, p in enumerate(self.catalog.photos):
             if p.path == path:
                 if self.idx == i: return
-                self.idx = i; self._show_current(); self._heavy_load_scheduler.start()
+                self.idx = i
+                self._show_current()
                 break
 
     def _filmstrip_loader(self, path: str, target_h: int) -> Optional[QPixmap]:
@@ -3013,10 +3127,16 @@ class CullingWidget(QWidget):
         pm = self._pm_thumb_cache.get(key)
         if pm is not None:
             return pm
-        if self._get_pil_half_cached(path) is not None:
+        if self._get_pil_half_cached(path) is not None or self._get_pil_full_cached(path) is not None:
             self._enqueue_thumb(path, target_h, priority=-80)
-        else:
-            self._enqueue_load(path, 'half', priority=-100)
+        elif self._load_path is not None and path != self._load_path and not self.view.loading:
+            with self._task_ready:
+                if path in self._missing_embedded_thumbs:
+                    if path not in self._load_failures:
+                        self._enqueue_load(path, 'half', FILMSTRIP_LOAD_PRIORITY)
+                elif not any((path, kind) in self._pending_tasks for kind in ('half', 'full')):
+                    self._enqueue(FILMSTRIP_LOAD_PRIORITY, (path, 'extract_thumb', target_h),
+                                  self._worker_extract_thumb, path, target_h, self._load_path)
         return None
 
 
@@ -3025,10 +3145,9 @@ class CullingWidget(QWidget):
         if not indices:
             self.filmstrip.set_items([])
             return
-        if self.idx not in indices:
-            self.idx = indices[0]
         current_pos = self._current_position(indices)
         if current_pos < 0:
+            self.idx = indices[0]
             current_pos = 0
         if not self.catalog.photos:
             self.filmstrip.set_items([])
@@ -3051,21 +3170,6 @@ class CullingWidget(QWidget):
 
         self.filmstrip.set_items(items)
 
-        target_h = max(32, self.filmstrip.height() - 0)
-        for it in items:
-            self._enqueue_thumb(it['path'], target_h, priority=-96)
-
-        sched = []
-        for d in range(1, 5 + 1):
-            j_f = self.idx + d; j_b = self.idx - d
-            if j_f < len(self.catalog.photos): sched.append((self.catalog.photos[j_f].path, d))
-            if j_b >= 0: sched.append((self.catalog.photos[j_b].path, d))
-        sched.sort(key=lambda x: x[1])
-
-        FILMSTRIP_BASE = -96
-        for pth, d in sched:
-            self._enqueue_thumb(pth, target_h, priority=FILMSTRIP_BASE + d)
-
     @Slot(str, dict)
     def _on_meta_ready(self, path: str, meta: Dict[str, str]):
         self._meta_cache[path] = meta
@@ -3073,17 +3177,14 @@ class CullingWidget(QWidget):
         if cur and cur.path == path:
             self._update_metadata(path)
     
-    @Slot(str, dict)
-    def _on_xmp_ready(self, path: str, data: Dict):
-        photo = next((p for p in self.catalog.photos if p.path == path), None)
-        if not photo:
-            return
-
+    @Slot(object, dict)
+    def _on_xmp_ready(self, photo: Photo, data: Dict):
         with photo.lock:
-            photo.xmp_loaded = True
-            if photo.is_dirty or photo.is_saving:
+            if photo.xmp_loaded:
                 return
+            photo.xmp_loaded = True
 
+            data = {name: value for name, value in data.items() if name not in photo.xmp_field_versions}
             rating_val = data.get('rating')
             label_val = data.get('color_label')
             selected_val = data.get('selected')
@@ -3108,13 +3209,16 @@ class CullingWidget(QWidget):
         photo_index = self.catalog.photos.index(photo)
         if selected_changed:
             self._apply_selection_change(previous_selected, current_selected)
+        previous_index = self.idx
         self._update_view_after_selection_change(photo_index)
 
-        cur = self._current()
-        if cur and cur.path == path:
-            self.view.set_selected(current_selected)
-
-        self._update_filmstrip()
+        if self.idx != previous_index:
+            self._show_current()
+        else:
+            cur = self._current()
+            if cur is photo:
+                self.view.set_selected(current_selected)
+            self._update_filmstrip()
         self._update_selected_badge_fast()
 
         if selected_changed:
@@ -3143,8 +3247,10 @@ class CullingWidget(QWidget):
             self.filmstrip.set_items([])
             self._refresh_statusbar()
             return
-        if self.idx not in indices:
+        pos = self._current_position(indices)
+        if pos < 0:
             self.idx = indices[0]
+            pos = 0
         p = self._current()
         if not p:
             self.meta_left.setText("")
@@ -3153,11 +3259,31 @@ class CullingWidget(QWidget):
             self._refresh_statusbar()
             return
 
-        self._load_xmp_if_needed(p)
+        with self._task_ready:
+            photo_changed = self._load_path != p.path
+            if photo_changed:
+                previous = self._last_preview_index
+                if previous is not None and previous != self.idx:
+                    self._preview_direction = 1 if self.idx > previous else -1
+                self._last_preview_index = self.idx
+                for key, preview in self._running_previews.items():
+                    if key[0] != p.path:
+                        preview.priority = None
+                for key, (priority, _) in list(self._pending_tasks.items()):
+                    if priority == FILMSTRIP_LOAD_PRIORITY:
+                        del self._pending_tasks[key]
+                for kind in ('half', 'full'):
+                    key = (self._load_path, kind)
+                    pending = self._pending_tasks.get(key)
+                    if pending is not None and pending[0] is not None:
+                        del self._pending_tasks[key]
+                self._load_path = p.path
+                self._task_ready.notify_all()
+            pil_half = self._get_pil_half_cached(p.path)
+            pil_full = self._get_pil_full_cached(p.path)
+            if pil_half is None and pil_full is None:
+                self._enqueue_load(p.path, 'half', -110)
 
-        pos = self._current_position(indices)
-        if pos < 0:
-            pos = indices.index(self.idx) if self.idx in indices else 0
         start = max(0, pos - 5)
         end = min(len(indices), pos + 6)
         for i in range(start, end):
@@ -3166,32 +3292,30 @@ class CullingWidget(QWidget):
             self._load_xmp_if_needed(visiblePhoto)
 
         self.view.set_selected(p.selected)
-        self._update_metadata(p.path)
         self._refresh_statusbar()
         self._update_filmstrip(k_forward=5, k_backward=5)
 
         area = self.view.contentsRect(); dpr = self.view.devicePixelRatioF()
         target_size = QSize(int(area.width() * dpr), int(area.height() * dpr))
-        cache_key = (p.path, target_size.width(), target_size.height())
-
-        with self.cache_lock:
-            pixmap = self.resized_pixmap_cache.get(cache_key)
-            pil_half = self.pil_half_cache.get(p.path)
+        self.view.set_pils(pil_full, pil_half)
+        full_fit = self.view._fit_uses_full()
+        pixmap = self._get_resized_pixmap(p.path, target_size, full_fit)
 
         if pixmap:
-            self.view.set_pils(self._get_pil_full_cached(p.path), pil_half)
-            self.view.set_rendered_pixmap(pixmap); self.view.set_loading(False)
-        elif pil_half:
-            self.view.set_pils(self._get_pil_full_cached(p.path), pil_half)
+            self.view.set_rendered_pixmap(pixmap, full_fit); self.view.set_loading(False)
+        elif pil_half or pil_full:
             self.view.set_rendered_pixmap(None); self.view.set_loading(False)
-            self._enqueue_build_resized_pixmap(p.path, target_size, -99)
+            self._enqueue_build_resized_pixmap(p.path, target_size, -99, full_fit)
         else:
-            self.view.set_pils(None, None)
             self.view.set_rendered_pixmap(None); self.view.set_loading(True)
 
         self.view.set_fit()
-        self._cancel_full_delay_timer()
-        if not pil_half or pixmap:
+        self._update_metadata(p.path)
+        if photo_changed:
+            self._cancel_full_delay_timer()
+            if pil_half:
+                self._start_full_delay_timer(p.path)
+        if photo_changed or not pil_half or pixmap:
             self._heavy_load_scheduler.start()
 
     @Slot(str, str)
@@ -3202,12 +3326,15 @@ class CullingWidget(QWidget):
         cur = self._current(); is_current = (cur and cur.path == path)
         if is_current:
             self.view.set_pils(self._get_pil_full_cached(path), self._get_pil_half_cached(path))
-            if kind == 'half':
+            full_fit = self.view._fit_uses_full()
+            if self.view._mode == 'fit' and (kind == 'half' or full_fit):
                 area = self.view.contentsRect(); dpr = self.view.devicePixelRatioF()
                 target_size = QSize(int(area.width() * dpr), int(area.height() * dpr))
-                target_h = max(32, (self.filmstrip.height() or self.filmstrip.sizeHint().height() or 104))
-                self._enqueue_thumb(path, target_h, priority=-79)
-                self._enqueue_build_resized_pixmap(path, target_size, -99)
+                self._enqueue_build_resized_pixmap(path, target_size, -99, full_fit)
+            if kind == 'half' and (self.view._pil_half is not None or path in self._load_failures):
+                self._start_full_delay_timer(path)
+            elif self._get_pil_full_cached(path) is not None:
+                self._cancel_full_delay_timer()
             if self.view.loading: self.view.set_loading(False)
             else: self.view.update()
             self._update_metadata(path)
@@ -3221,10 +3348,15 @@ class CullingWidget(QWidget):
         if path in self._load_failures:
             return
         self._load_failures.add(path)
-        self._show_toast(f"Failed to load image: {os.path.basename(path)}", 2000)
+        if kind == 'full' and self._get_pil_half_cached(path) is not None:
+            self._show_toast(f"Could not decode full-resolution RAW for {os.path.basename(path)}", 2000)
+        else:
+            self._show_toast(f"Failed to load image: {os.path.basename(path)}", 2000)
 
-    @Slot(str)
-    def _on_xmp_saved(self, path: str):
+    @Slot(str, bool)
+    def _on_xmp_saved(self, path: str, needs_save: bool):
+        if needs_save and not self._loader_stop:
+            self.autosave_timer.start(1500)
         self._refresh_statusbar()
         cur = self._current()
         if cur and cur.path == path:
@@ -3236,8 +3368,8 @@ class CullingWidget(QWidget):
         self.status_message.emit(f"Failed to save metadata for {os.path.basename(path)}", 3000)
         self._show_toast(f"Failed to save metadata: {os.path.basename(path)}", 2000)
 
-    @Slot(str, QSize, object)
-    def _on_resized_pixmap_ready(self, path: str, size: QSize, qimg_obj):
+    @Slot(str, QSize, object, bool)
+    def _on_resized_pixmap_ready(self, path: str, size: QSize, qimg_obj, full: bool):
         _plog(f"[SLOT] _on_resized_pixmap_ready received for path={os.path.basename(path)}")
         if qimg_obj is None:
             return
@@ -3251,11 +3383,12 @@ class CullingWidget(QWidget):
             print(f"Error converting QImage to QPixmap for {path}: {e}")
             return
 
-        self._put_resized_pixmap(path, size, pm)
+        self._put_resized_pixmap(path, size, pm, full)
         cur = self._current()
-        if cur and cur.path == path:
-            self.view.set_rendered_pixmap(pm)
+        if cur and cur.path == path and self.view._mode == 'fit' and full == self.view._fit_uses_full():
+            self.view.set_rendered_pixmap(pm, full)
             self.view.set_loading(False)
+            self._update_metadata(path)
 
 
     @Slot(str, int, object)
@@ -3284,21 +3417,27 @@ class CullingWidget(QWidget):
         _plog(f"User input settled. Scheduling heavy load for index {self.idx}.")
         self._schedule_loading_plan_fire()
 
-    def _apply_task_plan(self, plan: List[Tuple[int, Tuple, Callable[..., None], Tuple]]):
-        dedup: Dict[Tuple, Tuple[int, Callable[..., None], Tuple]] = {}
-        for priority, key, fn, args in plan:
-            prev = dedup.get(key)
-            if prev is None or priority < prev[0]:
-                dedup[key] = (priority, fn, args)
-        preserve_keys = set(dedup.keys())
-        self._flush_queue(preserve_keys=preserve_keys)
-        ordered = sorted(dedup.items(), key=lambda item: item[1][0])
-        for key, (priority, fn, args) in ordered:
-            self._enqueue(priority, key, fn, *args)
+    def _apply_task_plan(self, path: str, plan: List[Tuple[int, Tuple, Callable[..., None], Tuple]]):
+        with self._task_ready:
+            self._load_plan_path = path
+            planned = {key: priority for priority, key, _, _ in plan}
+            for key, preview in self._running_previews.items():
+                if key[0] != path:
+                    preview.priority = planned.get(key)
+            preserve = {(path, 'half'), (path, 'full')}
+            preserve.update(key for key in self._pending_tasks if key[0] == path
+                            and key[1] in ('resized_pixmap', 'resized_full_pixmap'))
+            preserve.update(key for key, (priority, _) in self._pending_tasks.items()
+                            if priority == FILMSTRIP_LOAD_PRIORITY)
+            self._flush_queue(preserve_keys=preserve)
+            for priority, key, fn, args in plan:
+                self._enqueue(priority, key, fn, *args)
 
     def _schedule_loading_plan_fire(self):
         cur = self._current()
-        if not cur:
+        indices = self._active_indices()
+        position = self._current_position(indices)
+        if not cur or position < 0:
             self._flush_queue(preserve_keys=set())
             return
         cur_path = cur.path; total = len(self.catalog.photos)
@@ -3311,10 +3450,13 @@ class CullingWidget(QWidget):
         def plan_load(path: str, kind: str, priority: int):
             plan.append((priority, (path, kind), self._worker_entry, (path, kind)))
 
-        def plan_xmp(path: str, priority: int):
-            plan.append((priority, (path, 'xmp'), self._worker_entry, (path, 'xmp')))
+        def plan_xmp(photo: Photo, priority: int):
+            if not photo.xmp_loaded:
+                plan.append((priority, (photo.path, 'xmp'), self._worker_read_xmp, (photo,)))
 
         def plan_resized(path: str, size: QSize, priority: int):
+            if self._get_resized_pixmap(path, size) is not None:
+                return
             plan.append(
                 (
                     priority,
@@ -3324,29 +3466,24 @@ class CullingWidget(QWidget):
                 )
             )
 
-        if self._get_pil_half_cached(cur_path) is None:
+        if self._get_pil_half_cached(cur_path) is None and self._get_pil_full_cached(cur_path) is None:
             plan_load(cur_path, 'half', -100)
 
-        plan_xmp(cur_path, -95)
+        plan_xmp(cur, -95)
 
-        self._start_full_delay_timer(cur_path)
-
-        neighbors: list[tuple[str,int]] = []
-        for d in range(1, 10 + 1):
-            j = self.idx + d
-            if j < total: neighbors.append((self.catalog.photos[j].path, d))
-        for d in range(1, 3 + 1):
-            j = self.idx - d
-            if j >= 0: neighbors.append((self.catalog.photos[j].path, d))
-        neighbors.sort(key=lambda x: x[1])
-
-        HALF_BASE = -60
-        for pth, d in neighbors:
-            plan_xmp(pth, HALF_BASE + d * 2)
-            if self._get_pil_half_cached(pth) is not None:
-                plan_resized(pth, target_size, HALF_BASE + d * 2 + 1)
+        neighbors = (
+            self.catalog.photos[indices[j]]
+            for direction, count in ((self._preview_direction, 10), (-self._preview_direction, 3))
+            for distance in range(1, count + 1)
+            if 0 <= (j := position + direction * distance) < len(indices)
+        )
+        for rank, photo in enumerate(neighbors, 1):
+            priority = -60 + rank * 2
+            plan_xmp(photo, priority)
+            if self._get_pil_half_cached(photo.path) is not None:
+                plan_resized(photo.path, target_size, priority + 1)
             else:
-                plan_load(pth, 'half', HALF_BASE + d * 2)
+                plan_load(photo.path, 'half', priority)
 
         neighbors_full: list[tuple[str,int]] = []
         for d in range(1, 5 + 1):
@@ -3359,34 +3496,44 @@ class CullingWidget(QWidget):
 
         FULL_BASE = -40
         for pth, d in neighbors_full:
+            if pth.lower().endswith('.cr3'):
+                continue
             if self._get_pil_full_cached(pth) is None:
                 plan_load(pth, 'full', FULL_BASE + d)
 
-        self._apply_task_plan(plan)
+        self._apply_task_plan(cur_path, plan)
 
     def _start_full_delay_timer(self, path: str):
-        if self._get_pil_full_cached(path) is not None: return
-        self._full_delay_timer.stop(); self._full_wait_target = path; self._full_delay_timer.start()
+        if self._get_pil_full_cached(path) is not None or self._full_wait_target == path:
+            return
+        self._full_wait_target = path
+        self._full_delay_timer.start()
 
     def _cancel_full_delay_timer(self):
         self._full_delay_timer.stop(); self._full_wait_target = None
 
     def _on_full_delay_fire(self):
-        if not self._full_wait_target: return
         cur = self._current()
-        if not cur or cur.path != self._full_wait_target: return
+        if not cur or cur.path != self._full_wait_target:
+            return
+        if self._is_user_hot():
+            self._full_delay_timer.start()
+            return
+        self._full_wait_target = None
         if self._get_pil_full_cached(cur.path) is None:
             self._enqueue_load(cur.path, 'full', -90)
 
-    def _load_all_xmp_data(self):
-        """Enqueue loading of XMP data for all photos at startup."""
-        for i, photo in enumerate(self.catalog.photos):
-            self._enqueue_xmp(photo.path, priority=100 + i)
+    def _request_current_full(self):
+        cur = self._current()
+        if cur and self._get_pil_full_cached(cur.path) is None:
+            self._cancel_full_delay_timer()
+            self._enqueue_load(cur.path, 'full', -105)
 
     def _load_selections(self):
         total = len(self.catalog.photos)
         if total == 0:
             return
+        self._selected_indices = None
 
         if os.path.exists(self.selections_path):
             try:
@@ -3422,8 +3569,7 @@ class CullingWidget(QWidget):
             selected_val = data.get('selected') if data else None
 
             with photo.lock:
-                if data:
-                    photo.xmp_loaded = True
+                photo.xmp_loaded = True
                 if rating_val is not None:
                     photo.rating = rating_val
                 if label_val is not None:
@@ -3468,6 +3614,10 @@ class CullingWidget(QWidget):
             return
 
         self.autosave_timer.stop()
+        if wait:
+            with self._task_ready:
+                writing = [photo for photo in self.catalog.photos if photo.saving_version is not None]
+                self._task_ready.wait_for(lambda: all(photo.saving_version is None for photo in writing))
 
         selected_paths = [p.path for p in self.catalog.photos if p.selected]
         data = {'root': self.catalog.root, 'saved_at': time.strftime('%Y-%m-%d %H:%M:%S'),
@@ -3481,25 +3631,20 @@ class CullingWidget(QWidget):
         tasks: List[Tuple[Photo, Dict, int]] = []
         for photo in self.catalog.photos:
             with photo.lock:
-                if not photo.is_dirty or photo.is_saving:
+                if photo.version == photo.saved_version or photo.saving_version is not None:
                     continue
                 data_to_write = {
-                    'rating': photo.rating,
-                    'color_label': photo.color_label,
-                    'selected': photo.selected
+                    name: getattr(photo, name) for name, edited_version in photo.xmp_field_versions.items()
+                    if edited_version > photo.saved_version
                 }
                 version = photo.version
-                photo.is_dirty = False
-                photo.is_saving = True
                 photo.saving_version = version
             tasks.append((photo, data_to_write, version))
 
         if not tasks:
             return
 
-        wait_events: List[threading.Event] = []
-
-        def _write_task_with_cleanup(path, data, photo_obj, version, done_event: Optional[threading.Event]):
+        def _write_task_with_cleanup(path, data, photo_obj, version):
             success = False
             try:
                 success = bool(write_xmp_sidecar(path, data))
@@ -3507,44 +3652,26 @@ class CullingWidget(QWidget):
                 print(f"Unexpected error saving XMP for {os.path.basename(path)}: {e}")
                 success = False
             finally:
-                signal_to_emit = None
-                try:
-                    with photo_obj.lock:
-                        if photo_obj.saving_version != version:
-                            return
-                        photo_obj.is_saving = False
-                        if photo_obj.version > version:
-                            photo_obj.is_dirty = True
-                            photo_obj.saving_version = version
-                            return
-                        if not success:
-                            photo_obj.is_dirty = True
-                            photo_obj.saving_version = version
-                            signal_to_emit = 'failed'
-                        else:
-                            photo_obj.saving_version = version
-                            signal_to_emit = 'saved'
-                finally:
-                    if done_event is not None:
-                        done_event.set()
-                if signal_to_emit == 'saved':
-                    self.signals.xmp_saved.emit(path)
-                elif signal_to_emit == 'failed':
+                with photo_obj.lock:
+                    if success:
+                        photo_obj.saved_version = version
+                    photo_obj.saving_version = None
+                    needs_save = photo_obj.version != photo_obj.saved_version
+                if success:
+                    self.signals.xmp_saved.emit(path, needs_save)
+                else:
                     self.signals.xmp_save_failed.emit(path)
 
         setattr(_write_task_with_cleanup, "_srp_metadata_save", True)
 
         for photo, payload, version in tasks:
-            done_event = threading.Event() if wait else None
-            if done_event is not None:
-                wait_events.append(done_event)
-            self._post_task(20, _write_task_with_cleanup, photo.path, payload, photo, version, done_event)
+            self._post_task(20, _write_task_with_cleanup, photo.path, payload, photo, version)
 
         self._show_temporary_status(f"Auto-saved metadata for {len(tasks)} photos.", 2000)
 
-        if wait and wait_events:
-            for ev in wait_events:
-                ev.wait()
+        if wait:
+            with self._task_ready:
+                self._task_ready.wait_for(lambda: all(photo.saving_version is None for photo, _, _ in tasks))
 
     @Slot()
     def _cleanup_qt_objects(self):
@@ -3565,15 +3692,17 @@ class CullingWidget(QWidget):
 
     @Slot()
     def _finish_cleanup_on_gui(self):
-        self.save_all_dirty_files()
-        self._flush_queue()
-
-        try:
-            self._taskq.join()
-        except Exception:
-            pass
-
-        self._loader_stop = True
+        with self._task_ready:
+            self._flush_queue()
+            for preview in self._running_previews.values():
+                preview.priority = None
+                if preview.cancellable and not preview.cancelled:
+                    preview.token.cancel()
+        self.save_all_dirty_files(wait=True)
+        with self._task_ready:
+            self._task_ready.wait_for(lambda: not self._taskq and not self._running_tasks)
+            self._loader_stop = True
+            self._task_ready.notify_all()
         try:
             for t in self._loader_threads:
                 t.join(timeout=0.5)
@@ -4153,7 +4282,7 @@ class AboutDialog(QDialog):
 
         oss_entries = [
             ("PySide6 (Qt for Python)", "https://www.qt.io/qt-for-python"),
-            ("rawpy", "https://github.com/letmaik/rawpy"),
+            ("FlashRaw (MIT or Apache-2.0)", "https://github.com/ybouane/flashraw"),
             ("Pillow", "https://python-pillow.org"),
             ("NumPy", "https://numpy.org"),
             ("psutil", "https://github.com/giampaolo/psutil"),
@@ -4176,6 +4305,15 @@ class AboutDialog(QDialog):
             f"color:{theme_color('text.secondary')}; font-size:9pt; background-color: transparent;"
         )
         os_layout.addWidget(oss_label)
+
+        if getattr(sys, 'frozen', False):
+            notices_path = Path(sys.executable).parent / 'licenses'
+            if notices_path.is_dir():
+                notices_url = QUrl.fromLocalFile(str(notices_path)).toString()
+                notices_label = QLabel(f'<a href="{_h(notices_url)}">Installed license notices</a>', open_source_section)
+                notices_label.setOpenExternalLinks(True)
+                notices_label.setStyleSheet(oss_label.styleSheet())
+                os_layout.addWidget(notices_label)
 
         layout.addWidget(open_source_section)
 
@@ -5136,15 +5274,13 @@ class AppWindow(QMainWindow):
 
 
 def _parse_version_tuple(version_str: str) -> Tuple[int, ...]:
-    parts = []
-    for part in version_str.split('.'):
-        part = part.strip()
-        if not part:
-            continue
-        if not part.isdigit():
-            raise ValueError(f"Invalid version component: {part}")
-        parts.append(int(part))
-    return tuple(parts)
+    parts = version_str.strip().split('.') if isinstance(version_str, str) else []
+    if not parts or any(not part.isdecimal() for part in parts):
+        raise ValueError(f"Invalid version: {version_str!r}")
+    numbers = [int(part) for part in parts]
+    while len(numbers) > 1 and numbers[-1] == 0:
+        numbers.pop()
+    return tuple(numbers)
 
 
 class UpdateNoticeDialog(QDialog):
@@ -5301,6 +5437,7 @@ def _check_for_updates(parent: QWidget):
 
 def main():
     parser = argparse.ArgumentParser(description='simple raw picker - A fast photo culling tool.')
+    parser.add_argument('--version', action='version', version=CURRENT_VERSION)
     parser.add_argument('root', nargs='?', help='Path to the photo folder (optional)')
     parser.add_argument('--workers', type=int, default=None, help='Number of loader threads (default: CPU-1, max 8, min 2)')
     parser.add_argument('--profile', action='store_true', help='Enable performance profiling logs')
@@ -5309,6 +5446,7 @@ def main():
     app = QApplication.instance() or QApplication(sys.argv)
     app.setOrganizationName("simple-raw-picker")
     app.setApplicationName("simple-raw-picker")
+    app.setApplicationVersion(CURRENT_VERSION)
     
     setattr(app, "_profile_enabled", bool(args.profile))
 
