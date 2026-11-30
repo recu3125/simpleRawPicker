@@ -5,13 +5,18 @@
 <h1 align="center">Simple Raw Picker</h1>
 
 <p align="center">
-  <a href ="https://recu3125.com/simplerawpicker/">Simple Raw Picker</a> is a fast, simple, free culling app for RAW files.<br>
+  A fast, simple, free culling app for RAW files.
 </p>
 
-<br><br>
+<p align="center">
+  <a href="https://github.com/recu3125/simpleRawPicker/releases/latest/download/simple-raw-picker-setup.zip">Download</a>
+  &middot;
+  <a href="https://recu3125.com/simplerawpicker/">Website</a>
+</p>
+
+<br>
+<br>
 
 <p align="center">
-  <a href="https://ko-fi.com/K3K61KXALF">
-    <img src="https://ko-fi.com/img/githubbutton_sm.svg" alt="ko-fi" />
-  </a>
+  <sub><a href="https://ko-fi.com/K3K61KXALF">Support on Ko-fi</a></sub>
 </p>
